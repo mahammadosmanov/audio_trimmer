@@ -10,6 +10,7 @@ interface Silence {
 
 export class AudioProcessor {
   static async detectSilence(filePath: string, minSilenceLen = 0.5, silenceThresh = -40): Promise<Silence[]> {
+    console.log(`[AudioProcessor] Detecting silence in ${filePath} (minSilenceLen=${minSilenceLen}, silenceThresh=${silenceThresh})`)
     return new Promise((resolve, reject) => {
       const silences: Silence[] = []
       let currentStart: number | null = null
@@ -33,14 +34,21 @@ export class AudioProcessor {
             currentStart = null
           }
         })
-        .on('end', () => resolve(silences))
-        .on('error', (err) => reject(err))
+        .on('end', () => {
+          console.log(`[AudioProcessor] Silence detection complete. Found ${silences.length} silences.`)
+          resolve(silences)
+        })
+        .on('error', (err) => {
+          console.error('[AudioProcessor] Error detecting silence:', err)
+          reject(err)
+        })
         .output('-') // Output to null
         .run()
     })
   }
 
   static calculateSplitPoints(silences: Silence[], totalDuration: number, targetChunkDuration: number): number[] {
+    console.log(`[AudioProcessor] Calculating split points. Total duration: ${totalDuration}, Target chunk: ${targetChunkDuration}`)
     const splitPoints: number[] = []
     let currentPos = 0
 
@@ -64,6 +72,7 @@ export class AudioProcessor {
         // Let's hard cut for now if no silence found, or extend slightly if allowed.
         // But user wants < 2 mins. So hard cut is safer if no silence.
         // OR: we look back from targetTime.
+        console.warn(`[AudioProcessor] No silence found between ${currentPos} and ${targetTime}. Hard cutting at ${targetTime}.`)
         splitPoints.push(targetTime)
         currentPos = targetTime
       } else {
@@ -72,11 +81,13 @@ export class AudioProcessor {
         
         // Cut in the middle of the silence
         const cutPoint = bestSilence.start + (bestSilence.duration / 2)
+        console.log(`[AudioProcessor] Found silence at ${bestSilence.start} (duration: ${bestSilence.duration}). Cutting at ${cutPoint}.`)
         splitPoints.push(cutPoint)
         currentPos = cutPoint
       }
     }
 
+    console.log(`[AudioProcessor] Split points calculated:`, splitPoints)
     return splitPoints
   }
 
@@ -85,41 +96,75 @@ export class AudioProcessor {
     const fileName = basename(filePath, extname(filePath))
     const outputDir = join(fileDir, `${fileName}_smart_trimmed`)
     
+    console.log(`[AudioProcessor] Splitting audio into ${outputDir}`)
+    
     if (!fs.existsSync(outputDir)) {
       fs.mkdirSync(outputDir)
     }
 
-    // We need to split into chunks: 0 -> p1, p1 -> p2, p2 -> end
-    const points = [0, ...splitPoints]
-    // We don't strictly need the end point for the loop, ffmpeg handles duration
-    
-    // However, fluent-ffmpeg doesn't easily support multiple outputs with different start/duration in one command 
-    // without complex filter graphs. 
-    // Easiest way: run ffmpeg for each chunk. Parallelize if possible.
-    
-    const promises = points.map((start, index) => {
-      return new Promise<void>((resolve, reject) => {
-        const nextPoint = points[index + 1]
-        const duration = nextPoint ? nextPoint - start : undefined // undefined means till end
+    return new Promise((resolve, reject) => {
+      // If no split points, just copy/process the single file
+      if (splitPoints.length === 0) {
+        const outputName = join(outputDir, `${fileName}_000${extname(filePath)}`)
+        console.log(`[AudioProcessor] No split points. Processing single file to ${outputName}`)
         
-        const outputName = join(outputDir, `${fileName}_${index.toString().padStart(3, '0')}${extname(filePath)}`)
-        
-        let command = ffmpeg(filePath).setStartTime(start)
-        
-        if (duration) {
-          command = command.setDuration(duration)
-        }
-        
-        command
+        ffmpeg(filePath)
           .output(outputName)
-          .on('end', () => resolve())
-          .on('error', (err) => reject(err))
+          .on('stderr', (line) => console.log(`[FFmpeg] ${line}`))
+          .on('end', () => {
+             AudioProcessor.checkFileSize(outputName)
+             resolve(outputDir)
+          })
+          .on('error', (err) => {
+            console.error(`[AudioProcessor] Error processing single file:`, err)
+            reject(err)
+          })
           .run()
-      })
-    })
+        return
+      }
 
-    await Promise.all(promises)
-    return outputDir
+      // Use segment muxer for robust splitting
+      const times = splitPoints.join(',')
+      const outputPattern = join(outputDir, `${fileName}_%03d${extname(filePath)}`)
+      
+      console.log(`[AudioProcessor] Using segment muxer with times: ${times}`)
+      
+      ffmpeg(filePath)
+        .outputOptions([
+          '-f', 'segment',
+          '-segment_times', times,
+          '-reset_timestamps', '1'
+        ])
+        .output(outputPattern)
+        .on('stderr', (line) => console.log(`[FFmpeg] ${line}`))
+        .on('end', () => {
+          console.log('[AudioProcessor] Splitting complete.')
+          // Verify generated files
+          fs.readdir(outputDir, (err, files) => {
+            if (!err) {
+              files.forEach(f => AudioProcessor.checkFileSize(join(outputDir, f)))
+            }
+            resolve(outputDir)
+          })
+        })
+        .on('error', (err) => {
+          console.error('[AudioProcessor] Splitting error:', err)
+          reject(err)
+        })
+        .run()
+    })
+  }
+
+  static checkFileSize(path: string) {
+    try {
+      const stats = fs.statSync(path)
+      console.log(`[AudioProcessor] File ${basename(path)} created. Size: ${stats.size} bytes.`)
+      if (stats.size <= 1024) {
+        console.warn(`[AudioProcessor] WARNING: File ${basename(path)} is very small (${stats.size} bytes). This might indicate an error.`)
+      }
+    } catch (e) {
+      console.error(`[AudioProcessor] Could not check size for ${path}`, e)
+    }
   }
   
   static async getDuration(filePath: string): Promise<number> {
